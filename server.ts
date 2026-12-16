@@ -3,13 +3,11 @@ import express, { Request, Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import {
-  Content,
-  FunctionDeclaration,
-  GoogleGenAI,
-  Part,
-  ThinkingLevel,
-  Type,
-} from '@google/genai';
+  llmGenerate,
+  LlmContent,
+  LlmPart,
+  LlmTool,
+} from './llm';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -17,44 +15,28 @@ const __dirname = path.dirname(__filename);
 const app = express();
 app.use(express.json({ limit: '5mb' }));
 
-const MODEL_FAST = 'gemini-4-hydrogen';
-const MODEL_REASONING = 'gemini-4-hydrogen';
+const MODEL_FAST =
+  process.env.LLM_MODEL_FAST || process.env.ANYMODEL_MODEL || 'pg/gpt-6-luna';
+const MODEL_REASONING =
+  process.env.LLM_MODEL_REASONING ||
+  process.env.ANYMODEL_MODEL ||
+  'pg/gpt-6-luna';
 
-function getAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    throw new Error(
-      'GEMINI_API_KEY не настроен на сервере. Проверьте Settings > Secrets.'
-    );
-  }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
+function sendLlmError(res: Response, err: unknown): void {
+  const status = (err as { status?: number })?.status;
+  const message = err instanceof Error ? err.message : String(err);
+  res
+    .status(typeof status === 'number' ? status : 500)
+    .json({ error: message });
 }
 
-function formatGeminiError(err: unknown): { status: number; message: string } {
-  const msg = err instanceof Error ? err.message : String(err);
-  if (msg.includes('GEMINI_API_KEY')) {
-    return { status: 500, message: msg };
+function parseJsonResponse(text: string): any {
+  let cleaned = (text || '').trim();
+  const fenced = cleaned.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  if (fenced) {
+    cleaned = fenced[1].trim();
   }
-  if (msg.includes('403') || msg.includes('PERMISSION_DENIED') || msg.includes('API_KEY_INVALID')) {
-    return {
-      status: 403,
-      message: 'Ошибка доступа к Gemini API. Проверьте ключ в Settings > Secrets.',
-    };
-  }
-  if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
-    return {
-      status: 429,
-      message: 'Превышен лимит запросов Gemini API. Повторите попытку через несколько секунд.',
-    };
-  }
-  return { status: 500, message: `Ошибка Gemini API: ${msg}` };
+  return JSON.parse(cleaned || '{}');
 }
 
 async function withRetry<T>(fn: () => Promise<T>, retries = 2): Promise<T> {
@@ -79,21 +61,21 @@ async function withRetry<T>(fn: () => Promise<T>, retries = 2): Promise<T> {
 // 1. AI-SELLER ENDPOINT (with Real Gemini Function Calling / CRM Tools)
 // ============================================================================
 
-const sellerTools: FunctionDeclaration[] = [
+const sellerTools: LlmTool[] = [
   {
     name: 'updateDealStage',
     description:
       'Обновить этап сделки клиента в CRM-воронке, когда диалог переходит на следующий шаг (например: квалификация, подбор продукта, отработка возражений, отправка оффера, согласие на оплату или отказ).',
-    parameters: {
-      type: Type.OBJECT,
+    parametersJsonSchema: {
+      type: 'object',
       properties: {
         stage: {
-          type: Type.STRING,
+          type: 'string',
           description:
             'Новый этап воронки: new | qualification | consultation | objections | offer | won | lost | sleeping',
         },
         reason: {
-          type: Type.STRING,
+          type: 'string',
           description: 'Короткое пояснение для лога CRM, почему сделка переведена на этот этап.',
         },
       },
@@ -104,34 +86,34 @@ const sellerTools: FunctionDeclaration[] = [
     name: 'updateLeadProfile',
     description:
       'Зафиксировать в карточке CRM выявленные потребности клиента, теги, рекомендованные продукты из каталога, ориентировочную сумму сделки (в рублях), сегмент и обновленное краткое саммари диалога.',
-    parameters: {
-      type: Type.OBJECT,
+    parametersJsonSchema: {
+      type: 'object',
       properties: {
         needs: {
-          type: Type.ARRAY,
-          items: { type: Type.STRING },
+          type: 'array',
+          items: { type: 'string' },
           description: 'Список выявленных потребностей или задач клиента.',
         },
         tags: {
-          type: Type.ARRAY,
-          items: { type: Type.STRING },
+          type: 'array',
+          items: { type: 'string' },
           description: 'Короткие теги для сегментации (например: Севастополь, Косметика, Оптом).',
         },
         recommendedProducts: {
-          type: Type.ARRAY,
-          items: { type: Type.STRING },
+          type: 'array',
+          items: { type: 'string' },
           description: 'Названия рекомендованных или выбранных клиентом продуктов строго из каталога.',
         },
         amount: {
-          type: Type.NUMBER,
+          type: 'number',
           description: 'Расчетная сумма сделки в рублях на основе цен из каталога.',
         },
         segment: {
-          type: Type.STRING,
+          type: 'string',
           description: 'Сегмент клиента (например: Розница, Обучение, B2B / Клиника, Косметика).',
         },
         summary: {
-          type: Type.STRING,
+          type: 'string',
           description: 'Краткое 1-2 предложения саммари текущей ситуации клиента для CRM.',
         },
       },
@@ -142,15 +124,15 @@ const sellerTools: FunctionDeclaration[] = [
     name: 'escalateToHuman',
     description:
       'Передать диалог живому менеджеру, если сработал триггер эскалации: клиент просит человека, жалуется/оформляет претензию, запрашивает нестандартный опт/скидку/отсрочку, или задает сложный медицинский вопрос вне базы знаний.',
-    parameters: {
-      type: Type.OBJECT,
+    parametersJsonSchema: {
+      type: 'object',
       properties: {
         reason: {
-          type: Type.STRING,
+          type: 'string',
           description: 'Четкая причина передачи диалога менеджеру.',
         },
         urgency: {
-          type: Type.STRING,
+          type: 'string',
           description: 'Срочность: high | normal',
         },
       },
@@ -171,8 +153,6 @@ app.post('/api/ai/seller', async (req: Request, res: Response) => {
       res.status(400).json({ error: 'Недостаточно данных для генерации ответа AI-продавца.' });
       return;
     }
-
-    const ai = getAiClient();
 
     const activeArticles = (knowledgeBase || []).filter(
       (a: { showToAi: boolean }) => a.showToAi
@@ -246,7 +226,7 @@ ${refsContext ? `ЭТАЛОННЫЕ ПРИМЕРЫ ОТВЕТОВ (ОРИЕНТ�
       .filter((m: { sender: string }) => m.sender !== 'system')
       .slice(-14);
 
-    const contents: Content[] = recentMessages.map((m: { sender: string; text: string }) => ({
+    const contents: LlmContent[] = recentMessages.map((m: { sender: string; text: string }) => ({
       role: m.sender === 'client' ? 'user' : 'model',
       parts: [{ text: m.text }],
     }));
@@ -265,14 +245,12 @@ ${refsContext ? `ЭТАЛОННЫЕ ПРИМЕРЫ ОТВЕТОВ (ОРИЕНТ�
     let replyText = '';
 
     const response1 = await withRetry(() =>
-      ai.models.generateContent({
+      llmGenerate({
         model: MODEL_FAST,
         contents,
-        config: {
-          systemInstruction,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          tools: [{ functionDeclarations: sellerTools }],
-        },
+        systemInstruction,
+        thinking: 'LOW',
+        tools: sellerTools,
       })
     );
 
@@ -280,7 +258,7 @@ ${refsContext ? `ЭТАЛОННЫЕ ПРИМЕРЫ ОТВЕТОВ (ОРИЕНТ�
 
     const firstCalls = response1.functionCalls;
     if (firstCalls && firstCalls.length > 0) {
-      const fnResponses: Part[] = [];
+      const fnResponses: LlmPart[] = [];
       for (const call of firstCalls) {
         const name = call.name as ExecutedToolAction['name'];
         const args = (call.args || {}) as Record<string, unknown>;
@@ -300,21 +278,19 @@ ${refsContext ? `ЭТАЛОННЫЕ ПРИМЕРЫ ОТВЕТОВ (ОРИЕНТ�
 
       const candidateContent = response1.candidates?.[0]?.content;
       if (candidateContent) {
-        const followUpContents: Content[] = [
+        const followUpContents: LlmContent[] = [
           ...contents,
           candidateContent,
           { role: 'user', parts: fnResponses },
         ];
 
         const response2 = await withRetry(() =>
-          ai.models.generateContent({
+          llmGenerate({
             model: MODEL_FAST,
             contents: followUpContents,
-            config: {
-              systemInstruction,
-              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-              tools: [{ functionDeclarations: sellerTools }],
-            },
+            systemInstruction,
+            thinking: 'LOW',
+            tools: sellerTools,
           })
         );
         totalOutputTokens += response2.usageMetadata?.candidatesTokenCount ?? 0;
@@ -338,8 +314,7 @@ ${refsContext ? `ЭТАЛОННЫЕ ПРИМЕРЫ ОТВЕТОВ (ОРИЕНТ�
       model: MODEL_FAST,
     });
   } catch (err) {
-    const formatted = formatGeminiError(err);
-    res.status(formatted.status).json({ error: formatted.message });
+    sendLlmError(res, err);
   }
 });
 
@@ -355,7 +330,6 @@ app.post('/api/ai/followup', async (req: Request, res: Response) => {
       return;
     }
 
-    const ai = getAiClient();
     const transcript = (deal.messages || [])
       .filter((m: { sender: string }) => m.sender !== 'system')
       .slice(-10)
@@ -373,12 +347,10 @@ ${transcript}
 Задача: напиши ОДНО деликатное, ненавязчивое контекстное follow-up сообщение для Telegram, чтобы мягко вернуть клиента в диалог (без шаблонного "ну что вы надумали?" и без давления). Максимум 3–4 предложения. Верни только текст сообщения.`;
 
     const response = await withRetry(() =>
-      ai.models.generateContent({
+      llmGenerate({
         model: MODEL_FAST,
-        contents: prompt,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        },
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        thinking: 'LOW',
       })
     );
 
@@ -388,8 +360,7 @@ ${transcript}
       model: MODEL_FAST,
     });
   } catch (err) {
-    const formatted = formatGeminiError(err);
-    res.status(formatted.status).json({ error: formatted.message });
+    sendLlmError(res, err);
   }
 });
 
@@ -404,8 +375,6 @@ app.post('/api/ai/rop-audit', async (req: Request, res: Response) => {
       res.status(400).json({ error: 'Недостаточно данных для аудита воронки.' });
       return;
     }
-
-    const ai = getAiClient();
 
     const dealsDigest = deals.map((d: any) => ({
       id: d.id,
@@ -452,90 +421,87 @@ ${JSON.stringify(dealsDigest, null, 2)}
 Отвечай строго на русском языке, конкретно, с цифрами и практическими формулировками.`;
 
     const response = await withRetry(() =>
-      ai.models.generateContent({
+      llmGenerate({
         model: MODEL_REASONING,
-        contents: prompt,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              executiveSummary: {
-                type: Type.STRING,
-                description: 'Краткий вывод AI-РОПа по состоянию воронки (2-3 предложения).',
-              },
-              conversionForecast: {
-                type: Type.STRING,
-                description: 'Оценка потенциала роста конверсии и выручки после устранения узких мест.',
-              },
-              bottlenecks: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    stage: { type: Type.STRING },
-                    severity: { type: Type.STRING, description: 'high | medium | low' },
-                    dropoffDescription: { type: Type.STRING },
-                    rootCause: { type: Type.STRING },
-                    actionPlan: { type: Type.STRING },
-                  },
-                  required: ['stage', 'severity', 'dropoffDescription', 'rootCause', 'actionPlan'],
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        thinking: 'HIGH',
+        jsonSchema: {
+          type: 'object',
+          properties: {
+            executiveSummary: {
+              type: 'string',
+              description: 'Краткий вывод AI-РОПа по состоянию воронки (2-3 предложения).',
+            },
+            conversionForecast: {
+              type: 'string',
+              description: 'Оценка потенциала роста конверсии и выручки после устранения узких мест.',
+            },
+            bottlenecks: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  stage: { type: 'string' },
+                  severity: { type: 'string', description: 'high | medium | low' },
+                  dropoffDescription: { type: 'string' },
+                  rootCause: { type: 'string' },
+                  actionPlan: { type: 'string' },
                 },
-              },
-              lostLeadsAlert: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    dealId: { type: Type.STRING },
-                    clientName: { type: Type.STRING },
-                    stage: { type: Type.STRING },
-                    riskReason: { type: Type.STRING },
-                    recommendedNextStep: { type: Type.STRING },
-                  },
-                  required: ['dealId', 'clientName', 'stage', 'riskReason', 'recommendedNextStep'],
-                },
-              },
-              scriptRecommendations: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    id: { type: Type.STRING },
-                    targetArticleId: { type: Type.STRING },
-                    targetArticleTitle: { type: Type.STRING },
-                    issueDetected: { type: Type.STRING },
-                    proposedRule: {
-                      type: Type.STRING,
-                      description: 'Готовый текст правила/скрипта для добавления в базу знаний.',
-                    },
-                    expectedImpact: { type: Type.STRING },
-                  },
-                  required: [
-                    'id',
-                    'targetArticleId',
-                    'targetArticleTitle',
-                    'issueDetected',
-                    'proposedRule',
-                    'expectedImpact',
-                  ],
-                },
+                required: ['stage', 'severity', 'dropoffDescription', 'rootCause', 'actionPlan'],
               },
             },
-            required: [
-              'executiveSummary',
-              'conversionForecast',
-              'bottlenecks',
-              'lostLeadsAlert',
-              'scriptRecommendations',
-            ],
+            lostLeadsAlert: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  dealId: { type: 'string' },
+                  clientName: { type: 'string' },
+                  stage: { type: 'string' },
+                  riskReason: { type: 'string' },
+                  recommendedNextStep: { type: 'string' },
+                },
+                required: ['dealId', 'clientName', 'stage', 'riskReason', 'recommendedNextStep'],
+              },
+            },
+            scriptRecommendations: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  id: { type: 'string' },
+                  targetArticleId: { type: 'string' },
+                  targetArticleTitle: { type: 'string' },
+                  issueDetected: { type: 'string' },
+                  proposedRule: {
+                    type: 'string',
+                    description: 'Готовый текст правила/скрипта для добавления в базу знаний.',
+                  },
+                  expectedImpact: { type: 'string' },
+                },
+                required: [
+                  'id',
+                  'targetArticleId',
+                  'targetArticleTitle',
+                  'issueDetected',
+                  'proposedRule',
+                  'expectedImpact',
+                ],
+              },
+            },
           },
+          required: [
+            'executiveSummary',
+            'conversionForecast',
+            'bottlenecks',
+            'lostLeadsAlert',
+            'scriptRecommendations',
+          ],
         },
       })
     );
 
-    const parsed = JSON.parse((response.text || '{}').trim());
+    const parsed = parseJsonResponse(response.text || '');
     res.json({
       report: {
         ...parsed,
@@ -545,8 +511,7 @@ ${JSON.stringify(dealsDigest, null, 2)}
       model: MODEL_REASONING,
     });
   } catch (err) {
-    const formatted = formatGeminiError(err);
-    res.status(formatted.status).json({ error: formatted.message });
+    sendLlmError(res, err);
   }
 });
 
@@ -561,8 +526,6 @@ app.post('/api/ai/qa-audit', async (req: Request, res: Response) => {
       res.status(400).json({ error: 'Недостаточно данных для аудита ОКК.' });
       return;
     }
-
-    const ai = getAiClient();
 
     const evaluatedRole: 'ai' | 'human' = deal.messages.some(
       (m: any) => m.sender === 'manager'
@@ -622,59 +585,56 @@ ${transcript}
 4. Отвечай строго на русском языке.`;
 
     const response = await withRetry(() =>
-      ai.models.generateContent({
+      llmGenerate({
         model: MODEL_REASONING,
-        contents: prompt,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              score: {
-                type: Type.INTEGER,
-                description: 'Итоговая оценка от 0 до 100.',
-              },
-              summary: {
-                type: Type.STRING,
-                description: 'Краткий вердикт ОКК по диалогу (2 предложения).',
-              },
-              criteria: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    name: { type: Type.STRING },
-                    score: { type: Type.INTEGER },
-                    comment: { type: Type.STRING },
-                  },
-                  required: ['name', 'score', 'comment'],
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        thinking: 'HIGH',
+        jsonSchema: {
+          type: 'object',
+          properties: {
+            score: {
+              type: 'integer',
+              description: 'Итоговая оценка от 0 до 100.',
+            },
+            summary: {
+              type: 'string',
+              description: 'Краткий вердикт ОКК по диалогу (2 предложения).',
+            },
+            criteria: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  name: { type: 'string' },
+                  score: { type: 'integer' },
+                  comment: { type: 'string' },
                 },
-              },
-              mistakes: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    quote: { type: Type.STRING },
-                    issue: { type: Type.STRING },
-                    betterAlternative: { type: Type.STRING },
-                  },
-                  required: ['quote', 'issue', 'betterAlternative'],
-                },
-              },
-              growthPoints: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
+                required: ['name', 'score', 'comment'],
               },
             },
-            required: ['score', 'summary', 'criteria', 'mistakes', 'growthPoints'],
+            mistakes: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  quote: { type: 'string' },
+                  issue: { type: 'string' },
+                  betterAlternative: { type: 'string' },
+                },
+                required: ['quote', 'issue', 'betterAlternative'],
+              },
+            },
+            growthPoints: {
+              type: 'array',
+              items: { type: 'string' },
+            },
           },
+          required: ['score', 'summary', 'criteria', 'mistakes', 'growthPoints'],
         },
       })
     );
 
-    const parsed = JSON.parse((response.text || '{}').trim());
+    const parsed = parseJsonResponse(response.text || '');
     res.json({
       qaReport: {
         ...parsed,
@@ -685,8 +645,7 @@ ${transcript}
       model: MODEL_REASONING,
     });
   } catch (err) {
-    const formatted = formatGeminiError(err);
-    res.status(formatted.status).json({ error: formatted.message });
+    sendLlmError(res, err);
   }
 });
 
@@ -701,8 +660,6 @@ app.post('/api/ai/autofunnel', async (req: Request, res: Response) => {
       res.status(400).json({ error: 'Выберите сегмент базы для генерации автоворонки.' });
       return;
     }
-
-    const ai = getAiClient();
 
     const prompt = `Ты — AI-маркетолог и архитектор автоворонок для нишевого B2C/B2B бизнеса "${workspace.businessName}" (${workspace.niche}).
 Tone of Voice: ${workspace.toneOfVoice}.
@@ -737,71 +694,67 @@ ${(products || []).map((p: any) => `- ${p.name} (${p.price} ₽): ${p.descriptio
 Отвечай строго на русском языке.`;
 
     const response = await withRetry(() =>
-      ai.models.generateContent({
+      llmGenerate({
         model: MODEL_FAST,
-        contents: prompt,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              segmentInsight: { type: Type.STRING },
-              strategyName: { type: Type.STRING },
-              leadMagnet: {
-                type: Type.OBJECT,
-                properties: {
-                  title: { type: Type.STRING },
-                  format: { type: Type.STRING },
-                  description: { type: Type.STRING },
-                },
-                required: ['title', 'format', 'description'],
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        thinking: 'MEDIUM',
+        jsonSchema: {
+          type: 'object',
+          properties: {
+            segmentInsight: { type: 'string' },
+            strategyName: { type: 'string' },
+            leadMagnet: {
+              type: 'object',
+              properties: {
+                title: { type: 'string' },
+                format: { type: 'string' },
+                description: { type: 'string' },
               },
-              offer: {
-                type: Type.OBJECT,
-                properties: {
-                  headline: { type: Type.STRING },
-                  valueProposition: { type: Type.STRING },
-                  urgencyNote: { type: Type.STRING },
-                  targetProducts: {
-                    type: Type.ARRAY,
-                    items: { type: Type.STRING },
-                  },
+              required: ['title', 'format', 'description'],
+            },
+            offer: {
+              type: 'object',
+              properties: {
+                headline: { type: 'string' },
+                valueProposition: { type: 'string' },
+                urgencyNote: { type: 'string' },
+                targetProducts: {
+                  type: 'array',
+                  items: { type: 'string' },
                 },
-                required: ['headline', 'valueProposition', 'urgencyNote', 'targetProducts'],
               },
-              messageSequence: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    id: { type: Type.STRING },
-                    dayOffset: { type: Type.INTEGER },
-                    dayLabel: { type: Type.STRING },
-                    channel: { type: Type.STRING, description: 'telegram | email | web' },
-                    goal: { type: Type.STRING },
-                    subject: { type: Type.STRING },
-                    text: { type: Type.STRING },
-                  },
-                  required: ['id', 'dayOffset', 'dayLabel', 'channel', 'goal', 'subject', 'text'],
+              required: ['headline', 'valueProposition', 'urgencyNote', 'targetProducts'],
+            },
+            messageSequence: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  id: { type: 'string' },
+                  dayOffset: { type: 'integer' },
+                  dayLabel: { type: 'string' },
+                  channel: { type: 'string', description: 'telegram | email | web' },
+                  goal: { type: 'string' },
+                  subject: { type: 'string' },
+                  text: { type: 'string' },
                 },
+                required: ['id', 'dayOffset', 'dayLabel', 'channel', 'goal', 'subject', 'text'],
               },
             },
-            required: ['segmentInsight', 'strategyName', 'leadMagnet', 'offer', 'messageSequence'],
           },
+          required: ['segmentInsight', 'strategyName', 'leadMagnet', 'offer', 'messageSequence'],
         },
       })
     );
 
-    const parsed = JSON.parse((response.text || '{}').trim());
+    const parsed = parseJsonResponse(response.text || '');
     res.json({
       campaign: parsed,
       tokensUsed: response.usageMetadata?.candidatesTokenCount ?? 0,
       model: MODEL_FAST,
     });
   } catch (err) {
-    const formatted = formatGeminiError(err);
-    res.status(formatted.status).json({ error: formatted.message });
+    sendLlmError(res, err);
   }
 });
 
