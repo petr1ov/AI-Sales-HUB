@@ -1,0 +1,6 @@
+{
+  "name": "AI-отдел продаж — B2B SaaS CRM",
+  "description": "Коробочная B2B SaaS-платформа, объединяющая CRM-воронку, базу знаний, симулятор Telegram-чата и мультиагентную AI-систему продаж (AI-Продавец, AI-РОП, AI-ОКК и Автоворонки).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
